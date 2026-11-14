@@ -1,0 +1,4 @@
+packaged.yaml
+*.zip
+__pycache__/
+*.pyc

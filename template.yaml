@@ -1,0 +1,595 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Webex Contact Center BYOVA gateway for Amazon Lex. One public load balancer,
+  one Fargate task, and a watcher that restarts the task when a Lex bot is created.
+
+Parameters:
+  HostName:
+    Type: String
+    Description: Public hostname for the gateway. The certificate must already cover this name.
+    AllowedPattern: "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}$"
+    ConstraintDescription: Use a lowercase DNS name such as byova.example.com.
+  CertificateArn:
+    Type: String
+    Description: Issued ACM certificate in this same region.
+    AllowedPattern: "^arn:aws[a-zA-Z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/[A-Za-z0-9-]+$"
+  HostedZoneId:
+    Type: String
+    Description: Route 53 hosted zone that owns the hostname. The stack creates the alias record.
+    AllowedPattern: "^Z[A-Z0-9]+$"
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the load balancer and the task. deploy.sh uses the default VPC.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two public subnets in different Availability Zones.
+  ImageUri:
+    Type: String
+    Default: ""
+    Description: Leave empty until deploy.sh has pushed the gateway image.
+  GatewayRepository:
+    Type: String
+    Default: https://github.com/webex/webex-byova-gateway-python.git
+    Description: Public gateway source cloned by the image build.
+    AllowedPattern: "^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\.git$"
+
+Conditions:
+  HasImage: !Not [!Equals [!Ref ImageUri, ""]]
+
+Resources:
+  ConfigBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub byova-config-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  ConfigBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ConfigBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ConfigBucket.Arn
+              - !Sub ${ConfigBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  GatewayRepositoryImage:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: byova-gateway
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      EmptyOnDelete: true
+
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/codebuild/${AWS::StackName}
+      RetentionInDays: 14
+
+  GatewayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${AWS::StackName}
+      RetentionInDays: 14
+
+  LexLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lex/${AWS::StackName}
+      RetentionInDays: 14
+
+  EnablerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-lex-enabler
+      RetentionInDays: 14
+
+  LexLogResourcePolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub ${AWS::StackName}-lex-logs
+      PolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Sid": "LexConversationLogs",
+                "Effect": "Allow",
+                "Principal": {"Service": "lexv2.amazonaws.com"},
+                "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                "Resource": "${LogGroupArn}:*",
+                "Condition": {
+                  "StringEquals": {"aws:SourceAccount": "${AccountId}"},
+                  "ArnLike": {"aws:SourceArn": "arn:${AWS::Partition}:lex:${AWS::Region}:${AccountId}:*"}
+                }
+              }
+            ]
+          }
+        - LogGroupArn: !GetAtt LexLogGroup.Arn
+          AccountId: !Ref AWS::AccountId
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-ecs-execution
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-ecs-task
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: lex-and-config
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListLexBots
+                Effect: Allow
+                Action:
+                  - lex:ListBots
+                  - lex:ListBotAliases
+                Resource: "*"
+              - Sid: CallLexBots
+                Effect: Allow
+                Action:
+                  - lex:RecognizeUtterance
+                  - lex:RecognizeText
+                Resource:
+                  - !Sub arn:${AWS::Partition}:lex:${AWS::Region}:${AWS::AccountId}:bot/*
+                  - !Sub arn:${AWS::Partition}:lex:${AWS::Region}:${AWS::AccountId}:bot-alias/*/*
+              - Sid: ReadGatewayConfig
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${ConfigBucket.Arn}/gateway.yaml
+
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-codebuild
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build-and-push
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BuildLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub ${BuildLogGroup.Arn}:*
+              - Sid: EcrAuth
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: EcrPush
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt GatewayRepositoryImage.Arn
+
+  ImageBuild:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub ${AWS::StackName}-image
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      TimeoutInMinutes: 60
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: !Sub
+          - |
+            version: 0.2
+            phases:
+              pre_build:
+                commands:
+                  - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
+                  - rm -rf src
+                  - git clone --depth 1 ${GatewayRepo} src
+              build:
+                commands:
+                  - |
+                    cd src
+                    printf '%s\n' \
+                      '' \
+                      'def _websocket_raw_mulaw(self) -> str:' \
+                      '    """Send Lex audio as raw mu-law chunks. Webex rejects a single WAV frame."""' \
+                      '    return "raw_chunk"' \
+                      '' \
+                      'AWSLexWebSocketConnector.get_websocket_output_mode = _websocket_raw_mulaw' \
+                      >> src/connectors/aws_lex_websocket_connector.py
+                    docker build -t byova-gateway:lab .
+                    docker tag byova-gateway:lab $ECR_REGISTRY/$ECR_REPOSITORY:lab
+              post_build:
+                commands:
+                  - docker push $ECR_REGISTRY/$ECR_REPOSITORY:lab
+          - GatewayRepo: !Ref GatewayRepository
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: ECR_REGISTRY
+            Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+          - Name: ECR_REPOSITORY
+            Value: !Ref GatewayRepositoryImage
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogGroup
+      Artifacts:
+        Type: NO_ARTIFACTS
+
+  EnablerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-lex-enabler
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: watch-lex-bots
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LambdaLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub ${EnablerLogGroup.Arn}:*
+              - Sid: ReadLexBots
+                Effect: Allow
+                Action:
+                  - lex:ListBots
+                  - lex:ListBotAliases
+                  - lex:ListBotLocales
+                  - lex:DescribeBotAlias
+                Resource: "*"
+              - Sid: EnableAliasLogs
+                Effect: Allow
+                Action: lex:UpdateBotAlias
+                Resource: !Sub arn:${AWS::Partition}:lex:${AWS::Region}:${AWS::AccountId}:bot-alias/*/*
+              - Sid: RestartGateway
+                Effect: Allow
+                Action:
+                  - ecs:DescribeServices
+                  - ecs:UpdateService
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/${AWS::StackName}
+              - Sid: RememberKnownBots
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/byova/${AWS::StackName}/known-bots
+
+  EnablerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: EnablerLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-lex-enabler
+      Runtime: python3.12
+      Handler: lambda_function.handler
+      Role: !GetAtt EnablerRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Code: lambda
+      Environment:
+        Variables:
+          LOG_GROUP_ARN: !GetAtt LexLogGroup.Arn
+          CLUSTER_NAME: !Ref Cluster
+          SERVICE_NAME: !Ref AWS::StackName
+          BOT_STATE_PARAMETER: !Sub /byova/${AWS::StackName}/known-bots
+
+  EnablerSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${AWS::StackName}-lex-enabler
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Id: enabler
+          Arn: !GetAtt EnablerFunction.Arn
+
+  EnablerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref EnablerFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EnablerSchedule.Arn
+
+  LabUserGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub ${AWS::StackName}-lab-users
+      Policies:
+        - PolicyName: lex-and-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BuildLexBots
+                Effect: Allow
+                Action:
+                  - lex:*
+                Resource: "*"
+              - Sid: PreviewVoices
+                Effect: Allow
+                Action:
+                  - polly:DescribeVoices
+                  - polly:SynthesizeSpeech
+                Resource: "*"
+              - Sid: ListLogGroups
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                Resource: "*"
+              - Sid: ReadLabLogs
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                  - logs:StartQuery
+                  - logs:GetQueryResults
+                Resource:
+                  - !GetAtt GatewayLogGroup.Arn
+                  - !Sub ${GatewayLogGroup.Arn}:*
+                  - !GetAtt LexLogGroup.Arn
+                  - !Sub ${LexLogGroup.Arn}:*
+                  - !GetAtt EnablerLogGroup.Arn
+                  - !Sub ${EnablerLogGroup.Arn}:*
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref AWS::StackName
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTPS entry for the BYOVA gateway
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8765
+          ToPort: 8765
+          CidrIp: 127.0.0.1/32
+
+  AlbToTask:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8765
+      ToPort: 8765
+      DestinationSecurityGroupId: !Ref TaskSecurityGroup
+      Description: Forward WebSocket traffic to the gateway task
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gateway task. Inbound only from the load balancer.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+
+  TaskFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref TaskSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8765
+      ToPort: 8765
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Description: Accept WebSocket traffic from the load balancer
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Ref AWS::StackName
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Subnets: !Ref SubnetIds
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: "300"
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: "true"
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${AWS::StackName}-ws
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8765
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "8765"
+      HealthCheckPath: /health
+      Matcher:
+        HttpCode: "200"
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  AliasRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref HostName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt LoadBalancer.DNSName
+        HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
+        EvaluateTargetHealth: true
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasImage
+    Properties:
+      Family: !Ref AWS::StackName
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "1024"
+      Memory: "2048"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: byova-gateway
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8765
+              Protocol: tcp
+          Environment:
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: AWS_DEFAULT_REGION
+              Value: !Ref AWS::Region
+            - Name: WEBSOCKET_PORT
+              Value: "8765"
+            - Name: GATEWAY_CONFIG_S3_URI
+              Value: !Sub s3://${ConfigBucket}/gateway.yaml
+            - Name: GATEWAY_HOSTNAME
+              Value: !Ref HostName
+          LinuxParameters:
+            InitProcessEnabled: true
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref GatewayLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: gateway
+
+  Service:
+    Type: AWS::ECS::Service
+    Condition: HasImage
+    DependsOn:
+      - Listener
+      - AlbToTask
+      - TaskFromAlb
+    Properties:
+      ServiceName: !Ref AWS::StackName
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      PlatformVersion: "1.4.0"
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: 180
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+      TaskDefinition: !Ref TaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups:
+            - !Ref TaskSecurityGroup
+          Subnets: !Ref SubnetIds
+      LoadBalancers:
+        - ContainerName: byova-gateway
+          ContainerPort: 8765
+          TargetGroupArn: !Ref TargetGroup
+
+Outputs:
+  WebSocketUrl:
+    Description: Data source URL. Use this exact value, with no path.
+    Value: !Sub wss://${HostName}
+  HostName:
+    Description: Service App domain. Hostname only, without wss://.
+    Value: !Ref HostName
+  ConfigBucket:
+    Value: !Ref ConfigBucket
+  CodeBuildProject:
+    Value: !Ref ImageBuild
+  ClusterName:
+    Value: !Ref Cluster
+  GatewayLogGroup:
+    Value: !Ref GatewayLogGroup
+  LexLogGroup:
+    Value: !Ref LexLogGroup
+  LabUserGroup:
+    Description: Add lab users to this IAM group so they can build Lex bots and read logs.
+    Value: !Ref LabUserGroup
