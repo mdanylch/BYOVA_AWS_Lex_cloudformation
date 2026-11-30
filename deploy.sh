@@ -2,7 +2,7 @@
 # Stand up the BYOVA Lex gateway in the account currently logged in to CloudShell.
 set -euo pipefail
 
-STACK_NAME="byova-gateway"
+STACK_NAME=""
 HOST_NAME=""
 CERTIFICATE_ARN=""
 HOSTED_ZONE_ID=""
@@ -15,9 +15,11 @@ Usage:
     --certificate-arn arn:aws:acm:REGION:ACCOUNT:certificate/ID \
     --hosted-zone-id Z1234567890ABC
 
-The certificate and the public hosted zone must already exist. This script
-creates the load balancer, the Fargate task, the gateway image, and the
-Lex watcher. Run it from AWS CloudShell in the same region as the certificate.
+The certificate and the public hosted zone must already exist. Run the
+command once for each hostname. Each hostname gets its own load balancer
+and its own Fargate task. The stack name is the first label of the hostname
+unless you pass --stack-name. Run this from AWS CloudShell in the same
+region as the certificate.
 EOF
 }
 
@@ -55,6 +57,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$HOST_NAME" ] || die "Pass --hostname"
+if [ -z "$STACK_NAME" ]; then
+  STACK_NAME="${HOST_NAME%%.*}"
+fi
 [ -n "$CERTIFICATE_ARN" ] || die "Pass --certificate-arn"
 [ -n "$HOSTED_ZONE_ID" ] || die "Pass --hosted-zone-id"
 HOSTED_ZONE_ID="${HOSTED_ZONE_ID#/hostedzone/}"
@@ -158,7 +163,7 @@ PACKAGE="$ROOT/packaged.yaml"
 aws cloudformation package \
   --template-file "$ROOT/template.yaml" \
   --s3-bucket "$ARTIFACT" \
-  --s3-prefix packaged \
+  --s3-prefix "packaged/${STACK_NAME}" \
   --output-template-file "$PACKAGE" \
   --region "$REGION"
 
@@ -177,6 +182,7 @@ deploy_stack() {
     --region "$REGION" \
     --capabilities CAPABILITY_NAMED_IAM \
     --no-fail-on-empty-changeset \
+    --tags "ByovaHostname=${HOST_NAME}" "ByovaZoneId=${HOSTED_ZONE_ID}" "ByovaDomain=${ZONE_NAME}" \
     --parameter-overrides \
       "HostName=$HOST_NAME" \
       "CertificateArn=$CERTIFICATE_ARN" \
@@ -186,7 +192,7 @@ deploy_stack() {
       "ImageUri=$image_uri"
 }
 
-echo "Creating the load balancer, repository, and watcher..."
+echo "Creating stack $STACK_NAME for $HOST_NAME"
 deploy_stack "$existing_image"
 
 output_value() {
@@ -221,9 +227,10 @@ while true; do
   sleep 20
 done
 
-DIGEST="$(aws ecr describe-images --repository-name byova-gateway --region "$REGION" \
+REPO="$(output_value ImageRepository)"
+DIGEST="$(aws ecr describe-images --repository-name "$REPO" --region "$REGION" \
   --image-ids imageTag=lab --query "imageDetails[0].imageDigest" --output text)"
-IMAGE_URI="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com/byova-gateway@${DIGEST}"
+IMAGE_URI="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com/${REPO}@${DIGEST}"
 
 echo "Starting the Fargate task..."
 deploy_stack "$IMAGE_URI"

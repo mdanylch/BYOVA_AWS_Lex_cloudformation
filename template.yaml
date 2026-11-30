@@ -40,7 +40,7 @@ Resources:
   ConfigBucket:
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: !Sub byova-config-${AWS::AccountId}-${AWS::Region}
+      BucketName: !Sub byova-${AWS::AccountId}-${AWS::Region}-${AWS::StackName}
       BucketEncryption:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
@@ -75,7 +75,7 @@ Resources:
   GatewayRepositoryImage:
     Type: AWS::ECR::Repository
     Properties:
-      RepositoryName: byova-gateway
+      RepositoryName: !Ref AWS::StackName
       ImageScanningConfiguration:
         ScanOnPush: true
       EncryptionConfiguration:
@@ -584,6 +584,8 @@ Outputs:
     Value: !Ref ConfigBucket
   CodeBuildProject:
     Value: !Ref ImageBuild
+  ImageRepository:
+    Value: !Ref GatewayRepositoryImage
   ClusterName:
     Value: !Ref Cluster
   GatewayLogGroup:

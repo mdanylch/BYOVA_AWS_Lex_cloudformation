@@ -1,13 +1,13 @@
 # BYOVA gateway for Amazon Lex
 
-This repository builds the Webex Contact Center BYOVA gateway in an AWS account and connects it to Amazon Lex. You run one command from AWS CloudShell. The command creates the load balancer, the Fargate task, the gateway image, DNS, logging, and a watcher that restarts the task when a Lex bot is added or removed.
+This repository builds the Webex Contact Center BYOVA gateway in an AWS account and connects it to Amazon Lex. You run one command from AWS CloudShell for each hostname. Each hostname gets its own load balancer, its own Fargate task, the gateway image, a DNS alias, logging, and a watcher that restarts that task when a Lex bot is added or removed.
 
 The domain, the public hosted zone, and an issued certificate must already exist. The script does not register a domain and it does not create the certificate.
 
 ## What you get
 
-- One internet-facing load balancer on port 443.
-- One Fargate task (1 vCPU, 2 GB) running the [Webex BYOVA gateway](https://github.com/webex/webex-byova-gateway-python).
+- One internet-facing load balancer on port 443 for that hostname.
+- One Fargate task (1 vCPU, 2 GB) running the [Webex BYOVA gateway](https://github.com/webex/webex-byova-gateway-python). Run the command again with another hostname to add another station.
 - Lex audio sent to Webex as raw G.711 mu-law chunks. The published gateway sends one WAV file, which Webex does not play, so the image build applies that fix.
 - A private S3 object that holds the gateway settings for your hostname.
 - Text conversation logs for every Lex bot alias, with English left enabled on the alias.
@@ -18,14 +18,14 @@ The gateway lists every Lex bot in the same account and region. Everyone using t
 
 ## Cost
 
-Left running all day, this size is roughly two US dollars a day in `us-east-1`: the Fargate task, the load balancer, and the public IPv4 addresses. Lex speech is billed only while calls are happening. Delete the stack when the lab is finished.
+Left running all day, one station is roughly two US dollars a day in `us-east-1`: the Fargate task, the load balancer, and the public IPv4 addresses. Each extra hostname adds another station at the same rate. Lex speech is billed only while calls are happening. Delete a station when that hostname is finished.
 
 ## Before you run the script
 
 1. Register a domain, or use one you already own.
 2. In Route 53, create a **public** hosted zone for that domain. Copy the Hosted zone ID. It looks like `Z0123456789ABC`.
 3. If the registrar is not Route 53, set the domain's name servers to the four name servers shown on the hosted zone.
-4. In AWS Certificate Manager, in the **same region** where you will run the gateway, request a public certificate for the gateway hostname, for example `byova.example.com`. Validate it with DNS. Wait until the status is **Issued**. Copy the certificate ARN.
+4. In AWS Certificate Manager, in the **same region** where you will run the gateway, request a public certificate that covers every hostname you will deploy, for example `byova.example.com` and `byova2.example.com`. One certificate can list all of them. Validate it with DNS. Wait until the status is **Issued**. Copy the certificate ARN.
 5. Do not create an A record for the hostname. The script creates the alias to the load balancer.
 6. The region must have a default VPC with subnets in at least two Availability Zones. A new AWS account has this.
 
@@ -43,11 +43,11 @@ chmod +x deploy.sh delete.sh
   --hosted-zone-id Z0123456789ABC
 ```
 
-Use your hostname, certificate ARN, and hosted zone ID. The first run usually takes 10 to 15 minutes. CodeBuild builds the image, then Fargate downloads it and the load balancer health check turns green.
+Use your hostname, certificate ARN, and hosted zone ID. The stack name is the first label of the hostname, so `byova-gateway2.example.com` creates stack `byova-gateway2`. Repeat the command with a different hostname to create another load balancer and another Fargate task. The certificate must cover that hostname too. The first run for each hostname usually takes 10 to 15 minutes. CodeBuild builds the image, then Fargate downloads it and the load balancer health check turns green.
 
-When it finishes, the script prints the WebSocket URL and the Service App domain. Run the same command again later to rebuild the image and update the stack.
+When it finishes, the script prints the WebSocket URL and the Service App domain. Run the same command again later, with the same hostname, to rebuild the image and update that station.
 
-Add each lab user to the IAM group printed at the end, named `byova-gateway-lab-users` unless you changed the stack name. In the IAM console, open the group and add the users. Those users can open the Lex console and CloudWatch logs.
+Add each lab user to the IAM group printed at the end. The group name is the stack name plus `-lab-users`, for example `byova-gateway2-lab-users`. In the IAM console, open the group and add the users. Those users can open the Lex console and CloudWatch logs.
 
 ## Register the gateway in Webex
 
@@ -81,17 +81,20 @@ On connect, the gateway sends the text `hello` so the bot can speak first. If no
 
 A new bot can take about two minutes to show up in Control Hub. Close the virtual agent list and open it again. A call that is already connected ends if a bot is created during that call, because the task is replaced.
 
-Gateway logs are in CloudWatch under `/ecs/byova-gateway`. Lex conversation logs are under `/aws/lex/byova-gateway`.
+Gateway logs are in CloudWatch under `/ecs/` plus the stack name. Lex conversation logs are under `/aws/lex/` plus the stack name. For `byova-gateway2.example.com` those groups are `/ecs/byova-gateway2` and `/aws/lex/byova-gateway2`.
 
-## Remove the lab
+## Remove one station
 
-This deletes the load balancer, the task, the image, the DNS record, and the log groups. It does not delete Lex bots.
+Pass the hostname and the domain. This deletes that station's load balancer, Fargate task, image, DNS alias, and log groups. It does not delete the certificate, the domain, or Lex bots. Other hostnames in the same account are left running.
 
 ```bash
-./delete.sh --region us-east-1
+./delete.sh \
+  --hostname byova-gateway2.example.com \
+  --domain example.com \
+  --region us-east-1
 ```
 
-Use the region where you deployed.
+Use the region where you deployed that hostname.
 
 ## Files
 
