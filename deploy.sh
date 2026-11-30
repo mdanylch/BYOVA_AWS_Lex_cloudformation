@@ -5,17 +5,16 @@ set -euo pipefail
 STACK_NAME=""
 HOST_NAME=""
 CERTIFICATE_ARN=""
-HOSTED_ZONE_ID=""
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 usage() {
   cat <<'EOF'
 Usage:
   ./deploy.sh --hostname byova.example.com \
-    --certificate-arn arn:aws:acm:REGION:ACCOUNT:certificate/ID \
-    --hosted-zone-id Z1234567890ABC
+    --certificate-arn arn:aws:acm:REGION:ACCOUNT:certificate/ID
 
-The certificate and the public hosted zone must already exist. Run the
+The certificate must already exist and must cover the hostname. Create the
+DNS record yourself. This script does not create or change DNS. Run the
 command once for each hostname. Each hostname gets its own load balancer
 and its own Fargate task. The stack name is the first label of the hostname
 unless you pass --stack-name. Run this from AWS CloudShell in the same
@@ -38,10 +37,6 @@ while [ "$#" -gt 0 ]; do
       CERTIFICATE_ARN="${2:-}"
       shift 2
       ;;
-    --hosted-zone-id)
-      HOSTED_ZONE_ID="${2:-}"
-      shift 2
-      ;;
     --stack-name)
       STACK_NAME="${2:-}"
       shift 2
@@ -61,8 +56,6 @@ if [ -z "$STACK_NAME" ]; then
   STACK_NAME="${HOST_NAME%%.*}"
 fi
 [ -n "$CERTIFICATE_ARN" ] || die "Pass --certificate-arn"
-[ -n "$HOSTED_ZONE_ID" ] || die "Pass --hosted-zone-id"
-HOSTED_ZONE_ID="${HOSTED_ZONE_ID#/hostedzone/}"
 
 echo "$HOST_NAME" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$' \
   || die "Hostname must be a lowercase DNS name"
@@ -70,8 +63,6 @@ echo "$STACK_NAME" | grep -Eq '^[a-z][a-z0-9-]{0,27}$' \
   || die "Stack name must be 1-28 lowercase letters, numbers, or hyphens, and start with a letter"
 echo "$CERTIFICATE_ARN" | grep -Eq '^arn:aws[a-zA-Z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/[A-Za-z0-9-]+$' \
   || die "Certificate ARN is not an ACM certificate ARN"
-echo "$HOSTED_ZONE_ID" | grep -Eq '^Z[A-Z0-9]+$' \
-  || die "Hosted zone id should look like Z0123456789ABC"
 
 REGION="$(echo "$CERTIFICATE_ARN" | cut -d: -f4)"
 export AWS_REGION="$REGION"
@@ -106,15 +97,6 @@ def covers(name: str) -> bool:
 if not any(covers(name.lower()) for name in names if name):
     sys.exit(f"Certificate does not cover {host}. Names: {', '.join(names)}")
 PY
-
-ZONE_NAME="$(aws route53 get-hosted-zone --id "$HOSTED_ZONE_ID" --query "HostedZone.Name" --output text)"
-ZONE_PRIVATE="$(aws route53 get-hosted-zone --id "$HOSTED_ZONE_ID" --query "HostedZone.Config.PrivateZone" --output text | tr '[:upper:]' '[:lower:]')"
-[ "$ZONE_PRIVATE" = "false" ] || die "Hosted zone $HOSTED_ZONE_ID is private. Webex needs a public zone."
-ZONE_NAME="${ZONE_NAME%.}"
-case "$HOST_NAME" in
-  "$ZONE_NAME"|*."$ZONE_NAME") ;;
-  *) die "Hostname $HOST_NAME is not inside hosted zone $ZONE_NAME" ;;
-esac
 
 VPC="$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query "Vpcs[0].VpcId" --output text)"
 [ -n "$VPC" ] && [ "$VPC" != "None" ] || die "No default VPC in $REGION. Create one before running this script."
@@ -182,11 +164,10 @@ deploy_stack() {
     --region "$REGION" \
     --capabilities CAPABILITY_NAMED_IAM \
     --no-fail-on-empty-changeset \
-    --tags "ByovaHostname=${HOST_NAME}" "ByovaZoneId=${HOSTED_ZONE_ID}" "ByovaDomain=${ZONE_NAME}" \
+    --tags "ByovaHostname=${HOST_NAME}" \
     --parameter-overrides \
       "HostName=$HOST_NAME" \
       "CertificateArn=$CERTIFICATE_ARN" \
-      "HostedZoneId=$HOSTED_ZONE_ID" \
       "VpcId=$VPC" \
       "SubnetIds=$SUBNET_CSV" \
       "ImageUri=$image_uri"
@@ -242,6 +223,9 @@ echo
 echo "Gateway is ready."
 echo "WebSocket URL: $(output_value WebSocketUrl)"
 echo "Service App domain: $(output_value HostName)"
+echo "Load balancer DNS name: $(output_value LoadBalancerDnsName)"
+echo "Load balancer hosted zone id: $(output_value LoadBalancerCanonicalHostedZoneId)"
+echo "Create an alias A record for $(output_value HostName) pointing at that load balancer. This script does not change DNS."
 echo "Lab users group: $(output_value LabUserGroup)"
 echo "Gateway logs: $(output_value GatewayLogGroup)"
 echo "Lex logs: $(output_value LexLogGroup)"

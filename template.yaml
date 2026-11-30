@@ -11,12 +11,8 @@ Parameters:
     ConstraintDescription: Use a lowercase DNS name such as byova.example.com.
   CertificateArn:
     Type: String
-    Description: Issued ACM certificate in this same region.
+    Description: Issued ACM certificate in this same region. DNS for the hostname is created outside this stack.
     AllowedPattern: "^arn:aws[a-zA-Z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/[A-Za-z0-9-]+$"
-  HostedZoneId:
-    Type: String
-    Description: Route 53 hosted zone that owns the hostname. The stack creates the alias record.
-    AllowedPattern: "^Z[A-Z0-9]+$"
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: VPC for the load balancer and the task. deploy.sh uses the default VPC.
@@ -494,17 +490,6 @@ Resources:
         - Type: forward
           TargetGroupArn: !Ref TargetGroup
 
-  AliasRecord:
-    Type: AWS::Route53::RecordSet
-    Properties:
-      HostedZoneId: !Ref HostedZoneId
-      Name: !Ref HostName
-      Type: A
-      AliasTarget:
-        DNSName: !GetAtt LoadBalancer.DNSName
-        HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
-        EvaluateTargetHealth: true
-
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Condition: HasImage
@@ -580,6 +565,12 @@ Outputs:
   HostName:
     Description: Service App domain. Hostname only, without wss://.
     Value: !Ref HostName
+  LoadBalancerDnsName:
+    Description: Point the hostname's alias record at this name. This stack does not create that DNS record.
+    Value: !GetAtt LoadBalancer.DNSName
+  LoadBalancerCanonicalHostedZoneId:
+    Description: Hosted zone id to use on the Route 53 alias record for this load balancer.
+    Value: !GetAtt LoadBalancer.CanonicalHostedZoneID
   ConfigBucket:
     Value: !Ref ConfigBucket
   CodeBuildProject:

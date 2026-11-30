@@ -1,22 +1,18 @@
 #!/bin/bash
-# Delete one gateway station: its load balancer, Fargate task, and DNS alias.
+# Delete one gateway station: its load balancer and Fargate task. DNS is left unchanged.
 set -euo pipefail
 
 HOST_NAME=""
-DOMAIN=""
-HOSTED_ZONE_ID=""
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 
 usage() {
   cat <<'EOF'
 Usage:
-  ./delete.sh --hostname byova-gateway2.example.com \
-    --domain example.com \
-    --region us-east-1
+  ./delete.sh --hostname byova-gateway2.example.com --region us-east-1
 
-Finds the station created for that hostname in that domain and deletes it.
-The load balancer, Fargate task, image, log groups, and DNS alias are removed.
-The certificate, the hosted zone, and Lex bots are left in the account.
+Finds the station created for that hostname and deletes the load balancer,
+Fargate task, image, and log groups. The DNS record, the certificate, and
+Lex bots are left in the account.
 EOF
 }
 
@@ -29,14 +25,6 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --hostname)
       HOST_NAME="${2:-}"
-      shift 2
-      ;;
-    --domain)
-      DOMAIN="${2:-}"
-      shift 2
-      ;;
-    --hosted-zone-id)
-      HOSTED_ZONE_ID="${2:-}"
       shift 2
       ;;
     --region)
@@ -54,60 +42,19 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$HOST_NAME" ] || die "Pass --hostname"
-[ -n "$DOMAIN" ] || [ -n "$HOSTED_ZONE_ID" ] || die "Pass --domain"
 [ -n "$REGION" ] || die "Pass --region, or run this in CloudShell so AWS_REGION is set."
-HOSTED_ZONE_ID="${HOSTED_ZONE_ID#/hostedzone/}"
-DOMAIN="${DOMAIN%.}"
 
 echo "$HOST_NAME" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$' \
   || die "Hostname must be a lowercase DNS name"
 echo "$REGION" | grep -Eq '^[a-z]{2}-[a-z]+-[0-9]+$' \
   || die "Region must look like us-east-1"
-if [ -n "$DOMAIN" ]; then
-  echo "$DOMAIN" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$' \
-    || die "Domain must be a lowercase DNS name"
-  case "$HOST_NAME" in
-    "$DOMAIN"|*."$DOMAIN") ;;
-    *) die "Hostname $HOST_NAME is not inside domain $DOMAIN" ;;
-  esac
-fi
-if [ -n "$HOSTED_ZONE_ID" ]; then
-  echo "$HOSTED_ZONE_ID" | grep -Eq '^Z[A-Z0-9]+$' \
-    || die "Hosted zone id should look like Z0123456789ABC"
-fi
 
 export AWS_REGION="$REGION"
 export AWS_DEFAULT_REGION="$REGION"
 
-if [ -z "$HOSTED_ZONE_ID" ]; then
-  HOSTED_ZONE_ID="$(python3 - "$DOMAIN" <<'PY'
+STACK_NAME="$(python3 - "$HOST_NAME" "$REGION" <<'PY'
 import json, subprocess, sys
-domain = sys.argv[1].lower().rstrip(".") + "."
-marker = None
-found = []
-while True:
-    cmd = ["aws", "route53", "list-hosted-zones", "--output", "json"]
-    if marker:
-        cmd.extend(["--marker", marker])
-    data = json.loads(subprocess.check_output(cmd))
-    for zone in data.get("HostedZones", []):
-        if zone.get("Name", "").lower() == domain and not zone.get("Config", {}).get("PrivateZone", False):
-            found.append(zone["Id"].rsplit("/", 1)[-1])
-    if not data.get("IsTruncated"):
-        break
-    marker = data.get("NextMarker")
-    if not marker:
-        break
-if len(found) != 1:
-    sys.exit(f"Expected one public hosted zone for {domain.rstrip('.')}, found {len(found)}.")
-print(found[0])
-PY
-)"
-fi
-
-STACK_NAME="$(python3 - "$HOST_NAME" "$HOSTED_ZONE_ID" "$REGION" <<'PY'
-import json, subprocess, sys
-host, zone, region = sys.argv[1:4]
+host, region = sys.argv[1:3]
 
 def aws(*args):
     return json.loads(subprocess.check_output(["aws", *args, "--output", "json"]))
@@ -116,7 +63,7 @@ tagged = aws(
     "resourcegroupstaggingapi", "get-resources",
     "--region", region,
     "--resource-type-filters", "cloudformation:stack",
-    "--tag-filters", f"Key=ByovaHostname,Values={host}", f"Key=ByovaZoneId,Values={zone}",
+    "--tag-filters", f"Key=ByovaHostname,Values={host}",
 )
 names = []
 for item in tagged.get("ResourceTagMappingList", []):
@@ -139,17 +86,17 @@ matched = []
 for name in names:
     data = aws("cloudformation", "describe-stacks", "--region", region, "--stack-name", name)
     params = {item["ParameterKey"]: item.get("ParameterValue", "") for item in data["Stacks"][0].get("Parameters", [])}
-    if params.get("HostName") == host and params.get("HostedZoneId") == zone:
+    if params.get("HostName") == host:
         matched.append(name)
 
 matched = sorted(set(matched))
 if len(matched) != 1:
-    sys.exit(f"Expected one station for {host} in zone {zone}, found {len(matched)}.")
+    sys.exit(f"Expected one station for {host}, found {len(matched)}.")
 print(matched[0])
 PY
 )"
 
-echo "Deleting stack $STACK_NAME for $HOST_NAME in zone $HOSTED_ZONE_ID"
+echo "Deleting stack $STACK_NAME for $HOST_NAME. DNS records are not changed."
 
 CONFIG_BUCKET="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" \
   --query "Stacks[0].Outputs[?OutputKey=='ConfigBucket'].OutputValue" --output text)"
@@ -163,4 +110,4 @@ aws cloudformation delete-stack --stack-name "$STACK_NAME" --region "$REGION"
 aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME" --region "$REGION"
 aws ssm delete-parameter --name "/byova/${STACK_NAME}/known-bots" --region "$REGION" >/dev/null 2>&1 || true
 
-echo "Deleted $HOST_NAME. The certificate, the domain, and Lex bots were not removed."
+echo "Deleted the load balancer and Fargate task for $HOST_NAME. DNS, the certificate, and Lex bots were not removed."

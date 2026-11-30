@@ -1,8 +1,8 @@
 # BYOVA gateway for Amazon Lex
 
-This repository builds the Webex Contact Center BYOVA gateway in an AWS account and connects it to Amazon Lex. You run one command from AWS CloudShell for each hostname. Each hostname gets its own load balancer, its own Fargate task, the gateway image, a DNS alias, logging, and a watcher that restarts that task when a Lex bot is added or removed.
+This repository builds the Webex Contact Center BYOVA gateway in an AWS account and connects it to Amazon Lex. You run one command from AWS CloudShell for each hostname. Each hostname gets its own load balancer, its own Fargate task, the gateway image, logging, and a watcher that restarts that task when a Lex bot is added or removed.
 
-The domain, the public hosted zone, and an issued certificate must already exist. The script does not register a domain and it does not create the certificate.
+Create the DNS record and the certificate yourself before you rely on the hostname. The script does not create, change, or delete DNS. It also does not create the certificate.
 
 ## What you get
 
@@ -26,8 +26,8 @@ Left running all day, one station is roughly two US dollars a day in `us-east-1`
 2. In Route 53, create a **public** hosted zone for that domain. Copy the Hosted zone ID. It looks like `Z0123456789ABC`.
 3. If the registrar is not Route 53, set the domain's name servers to the four name servers shown on the hosted zone.
 4. In AWS Certificate Manager, in the **same region** where you will run the gateway, request a public certificate that covers every hostname you will deploy, for example `byova.example.com` and `byova2.example.com`. One certificate can list all of them. Validate it with DNS. Wait until the status is **Issued**. Copy the certificate ARN.
-5. Do not create an A record for the hostname. The script creates the alias to the load balancer.
-6. The region must have a default VPC with subnets in at least two Availability Zones. A new AWS account has this.
+5. The region must have a default VPC with subnets in at least two Availability Zones. A new AWS account has this.
+6. After the script finishes, create an alias A record for the hostname. Point it at the load balancer DNS name the script prints, and use the load balancer hosted zone id it prints. The script does not create this record.
 
 ## Deploy from CloudShell
 
@@ -39,11 +39,10 @@ cd BYOVA_AWS_Lex_cloudformation
 chmod +x deploy.sh delete.sh
 ./deploy.sh \
   --hostname byova.example.com \
-  --certificate-arn arn:aws:acm:us-east-1:123456789012:certificate/your-certificate-id \
-  --hosted-zone-id Z0123456789ABC
+  --certificate-arn arn:aws:acm:us-east-1:123456789012:certificate/your-certificate-id
 ```
 
-Use your hostname, certificate ARN, and hosted zone ID. The stack name is the first label of the hostname, so `byova-gateway2.example.com` creates stack `byova-gateway2`. Repeat the command with a different hostname to create another load balancer and another Fargate task. The certificate must cover that hostname too. The first run for each hostname usually takes 10 to 15 minutes. CodeBuild builds the image, then Fargate downloads it and the load balancer health check turns green.
+Use your hostname and certificate ARN. The stack name is the first label of the hostname, so `byova-gateway2.example.com` creates stack `byova-gateway2`. Repeat the command with a different hostname to create another load balancer and another Fargate task. The certificate must cover that hostname too. The first run for each hostname usually takes 10 to 15 minutes. CodeBuild builds the image, then Fargate downloads it and the load balancer health check turns green. Then create the DNS alias yourself, using the load balancer name printed at the end.
 
 When it finishes, the script prints the WebSocket URL and the Service App domain. Run the same command again later, with the same hostname, to rebuild the image and update that station.
 
@@ -85,16 +84,15 @@ Gateway logs are in CloudWatch under `/ecs/` plus the stack name. Lex conversati
 
 ## Remove one station
 
-Pass the hostname and the domain. This deletes that station's load balancer, Fargate task, image, DNS alias, and log groups. It does not delete the certificate, the domain, or Lex bots. Other hostnames in the same account are left running.
+Pass the hostname. This deletes that station's load balancer, Fargate task, image, and log groups. It does not delete the DNS record, the certificate, or Lex bots. Other hostnames in the same account are left running.
 
 ```bash
 ./delete.sh \
   --hostname byova-gateway2.example.com \
-  --domain example.com \
   --region us-east-1
 ```
 
-Use the region where you deployed that hostname.
+Use the region where you deployed that hostname. The DNS alias stays. Change or remove that record yourself if the hostname should stop pointing at a deleted load balancer.
 
 ## Files
 
