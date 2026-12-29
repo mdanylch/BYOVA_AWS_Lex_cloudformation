@@ -10,7 +10,10 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  ./deploy.sh --hostname byova.example.com \
+  ./deploy.sh --hostname byova-gateway.cisco-sre.com \
+    --certificate-arn arn:aws:acm:REGION:ACCOUNT:certificate/ID
+
+  ./deploy.sh --hostname byova-gateway2.cisco-sre.com \
     --certificate-arn arn:aws:acm:REGION:ACCOUNT:certificate/ID
 
 The certificate must already exist and must cover the hostname. Create the

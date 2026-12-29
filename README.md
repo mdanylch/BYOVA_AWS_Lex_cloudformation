@@ -25,7 +25,7 @@ Left running all day, one station is roughly two US dollars a day in `us-east-1`
 1. Register a domain, or use one you already own.
 2. In Route 53, create a **public** hosted zone for that domain. Copy the Hosted zone ID. It looks like `Z0123456789ABC`.
 3. If the registrar is not Route 53, set the domain's name servers to the four name servers shown on the hosted zone.
-4. In AWS Certificate Manager, in the **same region** where you will run the gateway, request a public certificate that covers every hostname you will deploy, for example `byova.example.com` and `byova2.example.com`. One certificate can list all of them. Validate it with DNS. Wait until the status is **Issued**. Copy the certificate ARN.
+4. In AWS Certificate Manager, in the **same region** where you will run the gateway, request a public certificate that covers every hostname you will deploy, for example `byova-gateway.cisco-sre.com` and `byova-gateway2.cisco-sre.com`. A wildcard such as `*.cisco-sre.com` covers both. One certificate can list all of them. Validate it with DNS. Wait until the status is **Issued**. Copy the certificate ARN.
 5. The region must have a default VPC with subnets in at least two Availability Zones. A new AWS account has this.
 6. After the script finishes, create an alias A record for the hostname. Point it at the load balancer DNS name the script prints, and use the load balancer hosted zone id it prints. The script does not create this record.
 
@@ -38,11 +38,11 @@ git clone https://github.com/mdanylch/BYOVA_AWS_Lex_cloudformation.git
 cd BYOVA_AWS_Lex_cloudformation
 chmod +x deploy.sh delete.sh
 ./deploy.sh \
-  --hostname byova.example.com \
+  --hostname byova-gateway.cisco-sre.com \
   --certificate-arn arn:aws:acm:us-east-1:123456789012:certificate/your-certificate-id
 ```
 
-Use your hostname and certificate ARN. The stack name is the first label of the hostname, so `byova-gateway2.example.com` creates stack `byova-gateway2`. Repeat the command with a different hostname to create another load balancer and another Fargate task. The certificate must cover that hostname too. The first run for each hostname usually takes 10 to 15 minutes. CodeBuild builds the image, then Fargate downloads it and the load balancer health check turns green. Then create the DNS alias yourself, using the load balancer name printed at the end.
+Use your hostname and certificate ARN. The stack name is the first label of the hostname, so `byova-gateway.cisco-sre.com` creates stack `byova-gateway`. Repeat the command with `byova-gateway2.cisco-sre.com` to create the second station. Each hostname gets its own load balancer and its own Fargate task. The certificate must cover that hostname too. The first run for each hostname usually takes 10 to 15 minutes. CodeBuild builds the image, then Fargate downloads it and the load balancer health check turns green. Then create the DNS alias yourself, using the load balancer name printed at the end.
 
 When it finishes, the script prints the WebSocket URL and the Service App domain. Run the same command again later, with the same hostname, to rebuild the image and update that station.
 
@@ -52,14 +52,14 @@ Add each lab user to the IAM group printed at the end. The group name is the sta
 
 Use the hostname and WebSocket URL from the script output.
 
-1. In Webex Control Hub, create a Service App for the BYOVA gateway. The Data Exchange domain is the hostname only, such as `byova.example.com`. Do not include `wss://` or a path. Choose the schema **VoiceVirtualAgent_WebSocket**.
+1. In Webex Control Hub, create a Service App for the BYOVA gateway. The Data Exchange domain is the hostname only, such as `byova-gateway.cisco-sre.com`. Do not include `wss://` or a path. Choose the schema **VoiceVirtualAgent_WebSocket**.
 2. Authorize the Service App and create an access token.
 3. On the developer portal, register a data source. In the header, set `Authorization` to `Bearer` followed by the Service App token. The token already filled in on that page is a personal token and is rejected. The body is:
 
 ```json
 {
   "schemaId": "a38a10b7-43e4-4676-a076-a7d6dce9387d",
-  "url": "wss://byova.example.com",
+  "url": "wss://byova-gateway.cisco-sre.com",
   "audience": "BYOVAGateway",
   "subject": "callAudioData",
   "nonce": "byova-lab-1",
@@ -80,7 +80,7 @@ On connect, the gateway sends the text `hello` so the bot can speak first. If no
 
 A new bot can take about two minutes to show up in Control Hub. Close the virtual agent list and open it again. A call that is already connected ends if a bot is created during that call, because the task is replaced.
 
-Gateway logs are in CloudWatch under `/ecs/` plus the stack name. Lex conversation logs are under `/aws/lex/` plus the stack name. For `byova-gateway2.example.com` those groups are `/ecs/byova-gateway2` and `/aws/lex/byova-gateway2`.
+Gateway logs are in CloudWatch under `/ecs/` plus the stack name. Lex conversation logs are under `/aws/lex/` plus the stack name. For `byova-gateway2.cisco-sre.com` those groups are `/ecs/byova-gateway2` and `/aws/lex/byova-gateway2`.
 
 ## Remove one station
 
@@ -88,7 +88,11 @@ Pass the hostname. This deletes that station's load balancer, Fargate task, imag
 
 ```bash
 ./delete.sh \
-  --hostname byova-gateway2.example.com \
+  --hostname byova-gateway.cisco-sre.com \
+  --region us-east-1
+
+./delete.sh \
+  --hostname byova-gateway2.cisco-sre.com \
   --region us-east-1
 ```
 

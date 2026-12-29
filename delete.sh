@@ -8,7 +8,8 @@ REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 usage() {
   cat <<'EOF'
 Usage:
-  ./delete.sh --hostname byova-gateway2.example.com --region us-east-1
+  ./delete.sh --hostname byova-gateway.cisco-sre.com --region us-east-1
+  ./delete.sh --hostname byova-gateway2.cisco-sre.com --region us-east-1
 
 Finds the station created for that hostname and deletes the load balancer,
 Fargate task, image, and log groups. The DNS record, the certificate, and
